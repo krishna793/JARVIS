@@ -1,0 +1,43 @@
+﻿
+# Python environments and cache
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Secrets and environment configuration
+.env
+.env.*
+!.env.example
+
+# Downloaded AI models
+models/
+
+# Local databases
+data/*.db
+data/*.sqlite
+data/*.sqlite3
+
+# Runtime logs
+logs/
+
+# Generated images and archives
+*.png
+*.zip
+
+# IDE and operating system
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+
+# Backup files
+*.backup
+*_backup.py
+*.step7_backup
+
+# Historical integration snapshot
+jarvis_cross_encoder_integration/
