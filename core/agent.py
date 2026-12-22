@@ -1,3 +1,4 @@
+import json
 import logging
 
 from services.ollama_service import OllamaService
@@ -5,6 +6,7 @@ from services.embedding_service import EmbeddingService
 from services.context_budget import ContextBudgetManager
 
 from core.personality import SYSTEM_PROMPT
+from core.tool_engine import ToolEngine
 
 from memory.memory_manager import MemoryManager
 from memory.memory_commands import MemoryCommands
@@ -25,8 +27,6 @@ class JarvisAgent:
 
     MAX_CONVERSATION_TURNS = 20
 
-    # Retrieve a wider candidate pool, then pass only the best three
-    # reranked exchanges to the LLM context.
     MAX_RETRIEVAL_CANDIDATES = 16
     MAX_RETRIEVED_CONVERSATION_TURNS = 3
     MAX_PROJECT_KNOWLEDGE_FACTS = 8
@@ -35,13 +35,17 @@ class JarvisAgent:
     MAX_CONTEXT_TOKENS = 4096
     CHARS_PER_TOKEN = 4
 
+    MAX_TOOL_ROUNDS = 5
+    MAX_TOOL_CALLS_PER_TURN = 8
+
     def __init__(self):
 
         self.ollama = OllamaService()
+        self.tool_engine = ToolEngine()
+
         self.memory = MemoryManager()
         self.memory_retriever = MemoryRetriever(self.memory)
 
-        # Project knowledge shares the existing database manager.
         self.project_knowledge_manager = ProjectKnowledgeManager(
             self.memory
         )
@@ -49,13 +53,10 @@ class JarvisAgent:
             self.project_knowledge_manager
         )
 
-        # Runtime measurements are stored and retrieved separately from
-        # verified implementation facts.
         self.runtime_observation_manager = RuntimeObservationManager(
             self.memory
         )
-        # Share the same observation store with OllamaService so completed
-        # streaming inference runs are captured automatically.
+
         self.ollama.runtime_observation_manager = (
             self.runtime_observation_manager
         )
@@ -73,9 +74,6 @@ class JarvisAgent:
             self.semantic_conversation_retriever
         )
 
-        # The model is loaded lazily on the first reranking request.
-        # If it cannot load or score, build_retrieval_context keeps the
-        # original hybrid ranking instead.
         self.cross_encoder_reranker = CrossEncoderConversationReranker()
 
         self.memory_commands = MemoryCommands(self.memory)
@@ -135,14 +133,13 @@ class JarvisAgent:
             )
             return
 
-        # Index every pending turn, not only the latest one. This also
-        # gradually recovers turns whose earlier embedding attempts failed.
         self._index_unembedded_conversation_turns()
 
     @staticmethod
     def _format_embedding_text(turn):
-        """Build the consistent text representation used for indexing."""
+
         title = turn.get("title") or "Archived conversation"
+
         return (
             f"Conversation: {title}\n"
             f"User: {turn['user_content']}\n"
@@ -150,8 +147,9 @@ class JarvisAgent:
         )
 
     def _index_unembedded_conversation_turns(self, batch_size=16):
-        """Generate and persist embeddings for turns not yet indexed."""
+
         try:
+
             pending_turns = self.memory.get_unembedded_conversation_turns(
                 self.embedding_service.model
             )
@@ -162,7 +160,9 @@ class JarvisAgent:
             indexed_count = 0
 
             for start in range(0, len(pending_turns), batch_size):
+
                 batch = pending_turns[start:start + batch_size]
+
                 texts = [
                     self._format_embedding_text(turn)
                     for turn in batch
@@ -176,6 +176,7 @@ class JarvisAgent:
                     )
 
                 for turn, vector in zip(batch, vectors):
+
                     self.memory.save_conversation_embedding(
                         conversation_id=turn["conversation_id"],
                         user_message_id=turn["user_message_id"],
@@ -185,6 +186,7 @@ class JarvisAgent:
                         model=self.embedding_service.model,
                         embedding=vector
                     )
+
                     indexed_count += 1
 
             logger.info(
@@ -192,22 +194,23 @@ class JarvisAgent:
                 indexed_count,
                 self.embedding_service.model
             )
+
             return indexed_count
 
         except Exception:
-            # Archival has already committed. An embedding failure must not
-            # make the user lose a completed conversation turn. The next
-            # archive or manual backfill can retry the pending records.
+
             logger.exception(
                 "Conversation embedding indexing failed. "
                 "Archived turns remain saved and can be indexed later."
             )
+
             return 0
 
     @staticmethod
     def _is_runtime_observation_query(query):
-        """Avoid mixing measurements into ordinary implementation questions."""
+
         normalized = " ".join(str(query).lower().split())
+
         runtime_cues = (
             "runtime", "measured", "measurement", "measurements",
             "observed", "observation", "observations", "benchmark",
@@ -216,19 +219,26 @@ class JarvisAgent:
             "how fast did", "tokens per second", "tokens/sec", "latency",
             "throughput", "performance result", "performance measurement",
         )
+
         return any(cue in normalized for cue in runtime_cues)
 
     def _retrieve_runtime_observations(self, query):
-        """Retrieve relevant recorded measurements only for measurement queries."""
+
         if not self._is_runtime_observation_query(query):
             return []
 
-        manager = getattr(self, "runtime_observation_manager", None)
+        manager = getattr(
+            self,
+            "runtime_observation_manager",
+            None
+        )
+
         if manager is None:
             return []
 
         try:
             observations = manager.get_observations(limit=100)
+
         except Exception:
             logger.exception("Runtime observation retrieval failed.")
             return []
@@ -240,7 +250,9 @@ class JarvisAgent:
         }
 
         scored = []
+
         for observation in observations:
+
             searchable = " ".join((
                 str(observation.get("subject", "")),
                 str(observation.get("metric", "")),
@@ -248,19 +260,24 @@ class JarvisAgent:
                 str(observation.get("unit", "")),
                 str(observation.get("metadata", {})),
             )).lower().replace("_", " ").replace("-", " ")
+
             searchable_terms = set(searchable.split())
             score = len(query_terms & searchable_terms)
+
             scored.append((score, observation))
 
-        # Prefer query-matching observations; if no lexical match exists,
-        # return the newest records because the user explicitly asked for
-        # runtime/measurement evidence.
         matched = [item for item in scored if item[0] > 0]
         selected = matched if matched else scored
+
         selected.sort(
-            key=lambda item: (item[0], item[1].get("observed_at", ""), item[1].get("id", 0)),
+            key=lambda item: (
+                item[0],
+                item[1].get("observed_at", ""),
+                item[1].get("id", 0)
+            ),
             reverse=True,
         )
+
         return [
             observation
             for _, observation in selected[:self.MAX_RUNTIME_OBSERVATIONS]
@@ -273,8 +290,6 @@ class JarvisAgent:
             limit=5
         )
 
-        # Verified project facts are retrieved independently from personal
-        # memories and historical conversation exchanges.
         project_knowledge_results = []
 
         project_retriever = getattr(
@@ -284,18 +299,22 @@ class JarvisAgent:
         )
 
         if project_retriever is not None:
+
             try:
+
                 project_knowledge_results = project_retriever.retrieve(
                     query,
                     limit=self.MAX_PROJECT_KNOWLEDGE_FACTS,
                     verified_only=True
                 )
+
             except Exception:
-                # Project knowledge is an additional context source.
-                # Its failure must not disable the existing retrieval paths.
+
                 logger.exception("Project knowledge retrieval failed.")
 
-        runtime_observation_results = self._retrieve_runtime_observations(query)
+        runtime_observation_results = self._retrieve_runtime_observations(
+            query
+        )
 
         conversation_results = []
 
@@ -321,21 +340,28 @@ class JarvisAgent:
                 )
 
                 if reranker is not None and conversation_results:
+
                     try:
+
                         conversation_results = reranker.rerank(
                             query,
                             conversation_results,
                             limit=self.MAX_RETRIEVED_CONVERSATION_TURNS
                         )
+
                     except Exception:
+
                         logger.exception(
                             "Cross-encoder reranking failed; "
                             "using the original hybrid ranking."
                         )
+
                         conversation_results = conversation_results[
                             :self.MAX_RETRIEVED_CONVERSATION_TURNS
                         ]
+
                 else:
+
                     conversation_results = conversation_results[
                         :self.MAX_RETRIEVED_CONVERSATION_TURNS
                     ]
@@ -346,7 +372,6 @@ class JarvisAgent:
 
         else:
 
-            # Backward compatibility for isolated tests and older callers.
             legacy_retriever = getattr(
                 self,
                 "conversation_retriever",
@@ -511,6 +536,166 @@ class JarvisAgent:
 
         return fitted_messages
 
+    @staticmethod
+    def _parse_tool_arguments(arguments):
+
+        if arguments is None:
+            return {}
+
+        if isinstance(arguments, dict):
+            return arguments
+
+        if isinstance(arguments, str):
+
+            try:
+                parsed = json.loads(arguments)
+
+            except json.JSONDecodeError as error:
+                raise ValueError(
+                    "Tool arguments contain invalid JSON."
+                ) from error
+
+            if not isinstance(parsed, dict):
+                raise ValueError(
+                    "Tool arguments must decode to a JSON object."
+                )
+
+            return parsed
+
+        raise ValueError(
+            "Tool arguments must be a JSON object."
+        )
+
+    def _generate_response_with_tools(self, request_messages):
+
+        tool_engine = getattr(
+            self,
+            "tool_engine",
+            None
+        )
+
+        # Compatibility for isolated tests and older callers that construct
+        # JarvisAgent without running __init__.
+        if tool_engine is None:
+
+            return self.ollama.generate_response(request_messages)
+
+        tools = tool_engine.get_tool_definitions()
+
+        # Keep tool exchanges local to this inference request. They are not
+        # added to persistent conversation history.
+        working_messages = list(request_messages)
+
+        total_tool_calls = 0
+
+        for round_number in range(self.MAX_TOOL_ROUNDS):
+
+            assistant_response = (
+                self.ollama.generate_response_with_tools(
+                    working_messages,
+                    tools
+                )
+            )
+
+            if assistant_response is None:
+                return None
+
+            if not isinstance(assistant_response, dict):
+
+                logger.error(
+                    "Ollama returned an invalid tool-enabled response."
+                )
+
+                return None
+
+            tool_calls = assistant_response.get("tool_calls") or []
+
+            if not tool_calls:
+
+                answer = assistant_response.get("content")
+
+                if answer is None:
+                    return None
+
+                return answer
+
+            # Add the assistant's tool-call message to the temporary
+            # conversation so Ollama can process the tool results.
+            working_messages.append({
+                "role": "assistant",
+                "content": assistant_response.get("content", ""),
+                "tool_calls": tool_calls
+            })
+
+            for tool_call in tool_calls:
+
+                total_tool_calls += 1
+
+                if total_tool_calls > self.MAX_TOOL_CALLS_PER_TURN:
+
+                    logger.warning(
+                        "Maximum tool calls per turn reached."
+                    )
+
+                    return (
+                        "I've reached the tool-call limit for this request. "
+                        "Please narrow the task and try again."
+                    )
+
+                function = (
+                    tool_call.get("function", {})
+                    if isinstance(tool_call, dict)
+                    else {}
+                )
+
+                tool_name = function.get("name")
+
+                try:
+
+                    arguments = self._parse_tool_arguments(
+                        function.get("arguments", {})
+                    )
+
+                    result = tool_engine.execute_tool(
+                        tool_name,
+                        arguments
+                    )
+
+                except (TypeError, ValueError) as error:
+
+                    result = json.dumps({
+                        "error": str(error)
+                    })
+
+                except Exception:
+
+                    logger.exception(
+                        "Unexpected error while preparing tool call."
+                    )
+
+                    result = json.dumps({
+                        "error": "The requested tool could not be executed."
+                    })
+
+                logger.info(
+                    "Executed JARVIS tool: %s",
+                    tool_name
+                )
+
+                working_messages.append({
+                    "role": "tool",
+                    "content": result
+                })
+
+        logger.warning(
+            "Maximum tool-call rounds reached."
+        )
+
+        return (
+            "I couldn't complete that request within the permitted "
+            "tool-call rounds. Please try a more focused request."
+        )
+
     def process_message(self, user_input):
 
         memory_result = self.memory_commands.execute(user_input)
@@ -533,7 +718,9 @@ class JarvisAgent:
                 retrieval_context
             )
 
-            answer = self.ollama.generate_response(request_messages)
+            answer = self._generate_response_with_tools(
+                request_messages
+            )
 
             if answer is None:
 

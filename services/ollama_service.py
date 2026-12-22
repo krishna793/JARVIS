@@ -152,6 +152,71 @@ class OllamaService:
 
         return None
 
+    def generate_response_with_tools(self, messages, tools):
+        """Return the complete assistant message from a tool-enabled request.
+
+        Unlike generate_response(), this preserves tool_calls so the agent
+        can inspect and execute registered tools.
+        """
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "tools": tools,
+            "stream": False,
+            "think": False,
+            "keep_alive": self.keep_alive,
+        }
+
+        request = Request(
+            self.url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+
+        start_time = time.perf_counter()
+
+        try:
+            with urlopen(request, timeout=self.timeout) as response:
+                result = json.loads(response.read().decode("utf-8"))
+
+            elapsed = time.perf_counter() - start_time
+
+            message = result.get("message")
+
+            if not isinstance(message, dict):
+                logger.error("Ollama returned an invalid assistant message.")
+                return None
+
+            logger.info(
+                "Ollama tool-enabled request completed in %.2f seconds.",
+                elapsed,
+            )
+
+            return message
+
+        except HTTPError as error:
+            logger.error(
+                "Ollama HTTP error: %s - %s",
+                error.code,
+                error.reason,
+            )
+        except URLError as error:
+            logger.error(
+                "Could not connect to Ollama: %s",
+                error.reason,
+            )
+        except TimeoutError:
+            logger.error("Ollama tool-enabled request timed out.")
+        except json.JSONDecodeError:
+            logger.error("Ollama returned invalid JSON.")
+        except Exception:
+            logger.exception(
+                "Unexpected error during tool-enabled Ollama request."
+            )
+
+        return None
+
     def _record_runtime_observations(
         self,
         *,

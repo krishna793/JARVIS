@@ -1,11 +1,9 @@
 
-from core.agent import JarvisAgent
+from core.streaming_agent import StreamingJarvisAgent
 
 
 def main():
-
-    # Create the JARVIS agent
-    jarvis = JarvisAgent()
+    jarvis = StreamingJarvisAgent()
 
     print("\n================================")
     print("       J.A.R.V.I.S v0.2")
@@ -16,7 +14,6 @@ def main():
     print("Type 'exit' to shut down.\n")
 
     while True:
-
         user_input = input("You: ").strip()
 
         if user_input.lower() in ["exit", "quit"]:
